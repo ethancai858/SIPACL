@@ -76,7 +76,7 @@ lidar and nearest-car features were added to the observation (September 2026, `2
 From the repository root (where `Scenic/`, `metadrive/` and `Work/` live):
 
 ```bash
-git clone https://github.com/vitgruib/SIPACL
+git clone https://github.com/ethancai858/SIPACL
 cd SIPACL
 pip install -r reqs.txt      # installs the vendored Scenic + MetaDrive (editable) and the pinned deps
 ```
