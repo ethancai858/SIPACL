@@ -86,7 +86,7 @@ CSV         = os.path.join(_DIR, "runs_results.csv")
 P_BASE      = -1.0   # baseline condition  (replay_resample_prob value)
 P_TREATMENT =  0.75  # treatment condition (replay_resample_prob value)
 ROW_START   =  2     # first CSV row to read (1-indexed; row 1 = header)
-ROW_END     = 61     # last  CSV row to read (1-indexed, inclusive); None = no limit
+ROW_END     = None   # last  CSV row to read (1-indexed, inclusive); None = no limit
 
 # ═══════════════════════════════════════════════════════════════════════════════
 

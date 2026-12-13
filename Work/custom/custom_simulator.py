@@ -230,13 +230,18 @@ class CustomMetaDriveSimulation(DrivingSimulation):
 
         self.steps_taken += 1
 
-        # Terminal detection: set result so gym's done() is True
-        if self.result is None and hasattr(self.client, "vehicle"):
-            s = self.client.vehicle.get_state()
-            if s.get("crash_vehicle") or s.get("crash_object") or s.get("crash_building") or s.get("crash_sidewalk"):
-                self.result = {"reason": "crash"}
-            elif not s.get("on_lane", True):
-                self.result = {"reason": "out_of_road"}
+        # Terminal detection + terminal reward. The Rewarder monitor's terminal
+        # branches (+10 goal, -5 penalty) can only set ego.reward after this method
+        # has already read it, so the terminal reward never reached the gym —
+        # every episode was ending on the dense reward alone. Detect the same
+        # conditions here and assign the terminal reward on the step that ends
+        # the run; get_reward() re-checks so monitor-terminated episodes (whose
+        # Scenic-side state updates after step() runs) also report it.
+        outcome = self._terminal_outcome(ego_obj)
+        if outcome is not None:
+            if self.result is None:
+                self.result = {"reason": outcome[1]}
+            self.reward = outcome[0]
 
         if self.render and not self.render3D:
             self.client.render(
@@ -341,7 +346,31 @@ class CustomMetaDriveSimulation(DrivingSimulation):
             return False
         return self.steps_taken >= self.max_steps
 
+    def _terminal_outcome(self, ego_obj):
+        """(terminal_reward, reason) matching the Rewarder monitor's spec, or None:
+        +10 a victim crashes or leaves the road while the ego is clean; -5 the ego
+        crashes, leaves the road, or falls behind every victim."""
+        s = self.client.vehicle.get_state()
+        victims = [o for o in self.scene.objects[1:] if getattr(o, "isCar", False)]
+        ego_crashed = (s.get("crash_vehicle") or s.get("crash_object")
+                       or s.get("crash_building") or s.get("crash_sidewalk"))
+        ego_bad = ego_crashed or not s.get("on_lane", True)
+        victim_bad = any(
+            v.metaDriveActor.crash_vehicle or v.metaDriveActor.crash_object
+            or v._lane is None for v in victims)
+        if victim_bad and not ego_bad:
+            return 10.0, "victim_crashed"
+        if ego_bad:
+            return -5.0, ("crash" if ego_crashed else "out_of_road")
+        if victims and all(v.position.x > ego_obj.position.x for v in victims):
+            return -5.0, "fell_behind"
+        return None
+
     def get_reward(self):
+        if self.result is not None:
+            outcome = self._terminal_outcome(self.scene.objects[0])
+            if outcome is not None:
+                self.reward = outcome[0]
         return self.reward
 
     def get_info(self):
