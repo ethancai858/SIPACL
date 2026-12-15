@@ -70,6 +70,9 @@ class MetaDriveEnv(gym.Env):
         buffer_max: int = DEFAULT_BUFFER_MAX,
         gamma: float = 0.99,
         gae_lambda: float = 0.95,
+        lp_strategy: str = "pvl",
+        lp_ema_beta: float = DEFAULT_LP_EMA_BETA,
+        lp_rank_alpha: float = DEFAULT_LP_RANK_ALPHA,
     ):
         """
         buffer_dir: Directory for scene buffer files (scene_*.bin and *_.npy).
@@ -113,9 +116,12 @@ class MetaDriveEnv(gym.Env):
         self.buffer_p = max(0.0, min(1.0, replay_resample_prob)) if self.is_special_training else 0.0
         self.gamma = gamma
         self.gae_lambda = gae_lambda
-        self.lp_ema_beta = max(1e-6, min(1.0, float(DEFAULT_LP_EMA_BETA)))
+        if lp_strategy not in ("pvl", "l1", "abs"):
+            raise ValueError(f"Unknown lp_strategy: {lp_strategy!r}")
+        self.lp_strategy = lp_strategy
+        self.lp_ema_beta = max(1e-6, min(1.0, float(lp_ema_beta)))
         self.buffer_max = max(1, int(buffer_max))
-        self.lp_rank_alpha = max(1e-6, min(10.0, float(DEFAULT_LP_RANK_ALPHA)))
+        self.lp_rank_alpha = max(1e-6, min(10.0, float(lp_rank_alpha)))
 
         # On init, wipe any leftover scene/buffer files from a previous run in the same dir.
         # Each run gets a unique buffer_dir (seed + pid), so this is just a safety clear.
@@ -128,6 +134,7 @@ class MetaDriveEnv(gym.Env):
             for name in (
                 "buffer_filenames.npy",
                 "buffer_learning_potential.npy",
+                "buffer_last_reward.npy",
                 "plr_episode_seq.npy",
                 "episode_rewards.npy",
                 "episode_lp_values.npy",
@@ -144,6 +151,7 @@ class MetaDriveEnv(gym.Env):
         empty = np.array([])
         self.buffer_filenames = empty
         self.buffer_learning_potential = empty
+        self.buffer_last_reward = empty
         self._plr_episode_seq = 0
         self.episode_lp_log: list[float] = []
 
@@ -176,6 +184,7 @@ class MetaDriveEnv(gym.Env):
                 pass
             self.buffer_filenames = np.delete(self.buffer_filenames, 0)
             self.buffer_learning_potential = np.delete(self.buffer_learning_potential, 0)
+            self.buffer_last_reward = np.delete(self.buffer_last_reward, 0)
 
     # Huge LP so a newly added scene is chosen when we force-resample on the next reset.
     _NEW_SCENE_LEARNING_POTENTIAL = 1e10
@@ -235,6 +244,9 @@ class MetaDriveEnv(gym.Env):
         self.buffer_learning_potential = np.append(
             self.buffer_learning_potential,
             np.asarray(self._NEW_SCENE_LEARNING_POTENTIAL, dtype=np.float64),
+        )
+        self.buffer_last_reward = np.append(
+            self.buffer_last_reward, np.asarray(0.0, dtype=np.float64)
         )
         return scene, len(self.buffer_filenames) - 1, NEW
 
@@ -367,40 +379,45 @@ class MetaDriveEnv(gym.Env):
         self._closed = True
         
     def _lp_delta(self) -> float:
-        """Compute the raw PVL score for the episode that just ended.
+        """Compute the raw LP score for the episode that just ended.
 
-        Recomputes GAE over the episode's (reward, value) pairs (fed by log_step_data),
-        clamps each advantage to >= 0, and returns the mean. Only positive TD errors
-        count — steps where the critic was still surprised. High PVL = the policy is
-        still learning on this scene.
+        Recomputes GAE over the episode's (reward, value) pairs (fed by log_step_data)
+        and returns the mean per-step score: 'pvl' keeps only positive advantages
+        (critic still surprised), and 'abs' keeps the absolute advantage so that
+        negative advantages also contribute.
         """
         n = len(self._ep_rewards)
         if n == 0 or len(self._ep_values) == 0:
             return 0.0
         gamma, lam = self.gamma, self.gae_lambda
+        take_abs = self.lp_strategy == "abs"
         advantage = 0.0
-        positive_advantage_sum = 0.0
+        advantage_score_sum = 0.0
         for t in reversed(range(n)):
             is_terminal = t == n - 1
             next_v = 0.0 if is_terminal else self._ep_values[t + 1]
             # GAE delta: TD error propagated backwards with lambda. `not is_terminal`
             # doubles as the 0/1 bootstrap mask. The recursion carries the raw
-            # (unclamped) advantage; only the summed output below keeps the positive surprises.
+            # (unclamped) advantage; only the summed output below keeps the surprises.
             delta = self._ep_rewards[t] + gamma * next_v * (not is_terminal) - self._ep_values[t]
             advantage = delta + gamma * lam * (not is_terminal) * advantage
-            positive_advantage_sum += max(advantage, 0.0)
-        return positive_advantage_sum / n
+            advantage_score_sum += abs(advantage) if take_abs else max(advantage, 0.0)
+        return advantage_score_sum / n
 
-    def _compute_learning_progress(self, old_lp: float) -> float:
-        """EMA-smooth the raw PVL score and return the updated value for this buffer slot.
+    def _compute_learning_progress(self, old_lp: float, mean_r: float, prev_mean_r: float) -> float:
+        """EMA-smooth the raw LP score and return the updated value for this buffer slot.
 
+        raw score by lp_strategy:
+            pvl — mean positive GAE advantage over the episode
+            abs — mean absolute GAE advantage over the episode
+            l1  — |change in mean reward per step| since the scene's last visit
         On the first real visit (old_lp is the 1e10 placeholder), skip smoothing
         and return the raw score directly so the placeholder doesn't bias the EMA.
         On subsequent visits, blend the new raw score with the running EMA:
             new_lp = beta * raw + (1 - beta) * old_lp
         This reduces noise from episode-to-episode variance on the same scene.
         """
-        raw = self._lp_delta()
+        raw = abs(mean_r - prev_mean_r) if self.lp_strategy == "l1" else self._lp_delta()
         if old_lp >= 0.5 * self._NEW_SCENE_LEARNING_POTENTIAL:
             # First real visit — discard the 1e10 placeholder and use raw score directly.
             return float(raw)
@@ -427,14 +444,20 @@ class MetaDriveEnv(gym.Env):
                     f"Warning: working index {i} out of sync (filenames={len(self.buffer_filenames)} lp={len(self.buffer_learning_potential)}); skip logScores update"
                 )
                 return
-            lp_new = self._compute_learning_progress(self.buffer_learning_potential[i])
+            prev = float(self.buffer_last_reward[i]) if i < len(self.buffer_last_reward) else 0.0
+            lp_new = self._compute_learning_progress(self.buffer_learning_potential[i], mean_r, prev)
             self.buffer_learning_potential[i] = lp_new
+            if i < len(self.buffer_last_reward):
+                self.buffer_last_reward[i] = mean_r
         else:
-            # NEW: compute PVL immediately so the placeholder is replaced this episode.
+            # NEW: compute LP immediately so the placeholder is replaced this episode.
             if len(self.buffer_filenames) == 0:
                 return
-            lp_new = self._compute_learning_progress(self.buffer_learning_potential[-1])
+            prev = float(self.buffer_last_reward[-1]) if len(self.buffer_last_reward) else 0.0
+            lp_new = self._compute_learning_progress(self.buffer_learning_potential[-1], mean_r, prev)
             self.buffer_learning_potential[-1] = lp_new
+            if len(self.buffer_last_reward):
+                self.buffer_last_reward[-1] = mean_r
 
         self._plr_episode_seq += 1
 
@@ -488,6 +511,7 @@ class MetaDriveEnv(gym.Env):
         for name, arr in [
             ("buffer_filenames.npy", self.buffer_filenames),
             ("buffer_learning_potential.npy", self.buffer_learning_potential),
+            ("buffer_last_reward.npy", self.buffer_last_reward),
             ("plr_episode_seq.npy", np.array([self._plr_episode_seq], dtype=np.int64)),
             ("episode_lp_values.npy", np.asarray(self.episode_lp_log, dtype=np.float64)),
         ]:

@@ -131,6 +131,13 @@ class Args:
     """scene buffer dir (scene_*.bin and buffer_*.npy); default under Work/buffer_runs/ (see default_buffer_dir, _float_slug)"""
     buffer_max: int = 5000
     """max buffered scenes; FIFO eviction when full"""
+    lp_strategy: str = "pvl"
+    """Replay score: 'pvl' (mean positive GAE advantage), 'abs' (mean absolute GAE
+    advantage), or 'l1' (absolute change in mean reward per step)"""
+    lp_ema_beta: float = 0.2
+    """EMA smoothing factor for LP scores on revisited scenes"""
+    lp_rank_alpha: float = 1.0
+    """rank-sampling exponent: P(scene) proportional 1/rank**alpha by LP score"""
     # Algorithm specific arguments
     env_id: str = "ACL_MetaDrive"
     """the id of the environment"""
@@ -216,6 +223,9 @@ def make_env(env_id, idx, capture_video, run_name, gamma, max_steps_override=Non
             # so the LP delta uses the same discount and eligibility trace as the policy update.
             gamma=args.gamma,
             gae_lambda=args.gae_lambda,
+            lp_strategy=args.lp_strategy,
+            lp_ema_beta=args.lp_ema_beta,
+            lp_rank_alpha=args.lp_rank_alpha,
         )
 
         # Keep flattening because policy network expects a flat Box observation tensor.
@@ -340,6 +350,9 @@ def _write_run_to_csv(
         "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "seed": args.seed,
         "replay_resample_prob": args.replay_resample_prob,
+        "lp_strategy": args.lp_strategy,
+        "lp_ema_beta": args.lp_ema_beta,
+        "lp_rank_alpha": args.lp_rank_alpha,
         "total_timesteps": args.total_timesteps,
         "num_envs": args.num_envs,
         "learning_rate": args.learning_rate,
@@ -390,8 +403,9 @@ if __name__ == "__main__":
         f"Training: total_timesteps={args.total_timesteps}, batch_size={args.batch_size}, num_iterations={args.num_iterations} -> actual steps = {actual_timesteps}, replay_resample_prob={args.replay_resample_prob}, buffer_dir={args.buffer_dir}"
     )
     run_name = (
-        f"p{args.replay_resample_prob}s{args.sampler_type}"
-        f"{datetime.now().strftime('%H%M')}"
+        f"p{args.replay_resample_prob}s{args.sampler_type}{args.lp_strategy}"
+        f"b{args.lp_ema_beta}a{args.lp_rank_alpha}_seed{args.seed}"
+        f"_{datetime.now():%Y%m%d_%H%M%S_%f}_{os.getpid()}"
     )
     results_csv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "runs_results.csv")
     episode_returns_log, episode_lengths_log = [], []
@@ -688,7 +702,6 @@ if __name__ == "__main__":
         metadrive_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         runs_dir = os.path.join(metadrive_dir, "runs")
         os.makedirs(runs_dir, exist_ok=True)
-        # Save model with same name as run_name: p<prob>s<sampler><HHMM>.pt
         model_path = os.path.join(runs_dir, f"{run_name}.pt")
         torch.save(agent.state_dict(), model_path)
         model_path_abs = os.path.abspath(model_path)

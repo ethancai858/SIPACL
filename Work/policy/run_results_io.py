@@ -8,9 +8,32 @@ Legacy CSV files may still have extra columns (e.g. old lp_scene_*); append_run_
 """
 from __future__ import annotations
 
+import contextlib
 import csv
 import os
 from typing import Any, Dict, Iterable, List, Tuple
+
+try:
+    import fcntl
+except ImportError:  # Windows: single-writer runs, skip locking
+    fcntl = None
+
+
+@contextlib.contextmanager
+def _csv_lock(path: str):
+    """Serialize read-modify-write access across parallel training processes;
+    without it, two runs finishing together can overwrite each other's rows."""
+    if fcntl is None:
+        yield
+        return
+    fd = os.open(path + ".lock", os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
 
 RUN_RESULTS_HEADER: List[str] = [
     "run_name",
@@ -120,6 +143,12 @@ def append_run_row_csv(path: str, row_values: Dict[str, Any]) -> None:
     if missing:
         raise KeyError(f"row_values missing keys: {sorted(missing)}")
 
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    with _csv_lock(path):
+        _append_run_row_csv(path, row_values)
+
+
+def _append_run_row_csv(path: str, row_values: Dict[str, Any]) -> None:
     extras_in_row = _sorted_extra_keys(row_values.keys())
 
     def merged_header(first_row_cells: List[str]) -> List[str]:
@@ -140,9 +169,6 @@ def append_run_row_csv(path: str, row_values: Dict[str, Any]) -> None:
         return [_csv_cell(d.get(h, "")) for h in headers]
 
     if not os.path.isfile(path):
-        parent = os.path.dirname(os.path.abspath(path))
-        if parent:
-            os.makedirs(parent, exist_ok=True)
         header = merged_header([])
         with open(path, "w", newline="", encoding="utf-8-sig") as f:
             w = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
